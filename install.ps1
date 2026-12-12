@@ -1,26 +1,31 @@
-# Installs GpuCapGuard as a hidden startup task (runs as SYSTEM). Run as Administrator.
+# Installs GpuCapGuard: starts at your logon with admin rights (no UAC prompt) and shows a tray icon.
+# Run as Administrator.
 $ErrorActionPreference = 'Stop'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
            [Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw 'Run this script from an Administrator PowerShell.' }
 
-$src = Split-Path -Parent $MyInvocation.MyCommand.Path
-$dst = Join-Path $env:ProgramFiles 'GpuCapGuard'   # admin-only folder: the SYSTEM task can't be hijacked
+$src  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$dst  = Join-Path $env:ProgramFiles 'GpuCapGuard'    # admin-only folder: the elevated task can't be hijacked
+$user = (Get-CimInstance Win32_ComputerSystem).UserName   # the signed-in user (DOMAIN\name)
+if (-not $user) { $user = "$env:USERDOMAIN\$env:USERNAME" }
 
 & "$src\build.ps1"   # always build from source, so the installed exe matches the code
 
 Stop-ScheduledTask -TaskName GpuCapGuard -ErrorAction SilentlyContinue
 Get-Process GpuCapGuard -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-Sleep 1
 New-Item -ItemType Directory -Force $dst | Out-Null
 Copy-Item "$src\GpuCapGuard.exe" $dst -Force
 if (-not (Test-Path "$dst\GpuCapGuard.ini")) { Copy-Item "$src\GpuCapGuard.ini" $dst }   # keep existing settings
 
 $action    = New-ScheduledTaskAction -Execute "$dst\GpuCapGuard.exe"
-$trigger   = New-ScheduledTaskTrigger -AtStartup
-$principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+$trigger   = New-ScheduledTaskTrigger -AtLogOn -User $user
+$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
 $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-             -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+             -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName GpuCapGuard -Action $action -Trigger $trigger -Principal $principal `
                        -Settings $settings -Force | Out-Null
 Start-ScheduledTask -TaskName GpuCapGuard
-"Installed to $dst and started. Settings: $dst\GpuCapGuard.ini  Log: $env:ProgramData\GpuCapGuard\log.txt"
+"Installed to $dst for $user and started (look for the G icon in the tray)."
+"Settings: $dst\GpuCapGuard.ini   Log: $env:ProgramData\GpuCapGuard\log.txt"
