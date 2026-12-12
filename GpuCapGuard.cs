@@ -8,6 +8,11 @@
 // Modes (GpuCapGuard.ini):
 //   stable - NVPCF kept off: fixed default limit (e.g. 115 W), never capped, no flicker.
 //   boost  - NVPCF on (Dynamic Boost, e.g. 140 W); falls back to stable the moment the cap appears.
+//   boostretry - like boost, but after a fallback it periodically tries (only while the GPU is idle)
+//                to switch Dynamic Boost back on; if the cap is still there it backs off (10 -> 20 -> 40 -> 60 min).
+//
+// Note: a fixed 140 W without NVPCF is not possible - laptop drivers refuse manual power limits
+// ("Changing power management limit is not supported").
 //
 // Runs as SYSTEM from a scheduled task. License: MIT.
 using System;
@@ -20,7 +25,7 @@ using System.Threading;
 
 static class GpuCapGuard
 {
-    const string Version = "1.0.0";
+    const string Version = "1.1.0";
 
     // ---------- NVML (NVIDIA Management Library, installed with the driver) ----------
     [StructLayout(LayoutKind.Sequential)] struct NvmlUtil { public uint gpu; public uint memory; }
@@ -45,8 +50,16 @@ static class GpuCapGuard
     static double IdleUtil = 15;         // GPU % below this = idle
     static int PollSeconds = 5;
     static int StartupDelaySeconds = 30;
+    static int RetryMinutes = 10;        // boostretry: first retry after a fallback
+    static int RetryMaxMinutes = 60;     // boostretry: longest wait between retries
     static string NvpcfId = "";          // auto-detected if empty
     static string GpuId = "";            // auto-detected if empty
+
+    // boostretry state
+    static bool fallback;                // we turned NVPCF off because of a cap
+    static int retryWait;                // current wait between retries (minutes)
+    static DateTime nextRetry = DateTime.MaxValue;
+    static DateTime lastRestore = DateTime.MinValue;
 
     static readonly string LogPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"GpuCapGuard\log.txt");
@@ -76,7 +89,8 @@ static class GpuCapGuard
             RestartGpu("boost mode at startup");
         }
 
-        int cappedPolls = 0;
+        int cappedPolls = 0, idlePolls = 0;
+        retryWait = RetryMinutes;
         DateTime lastRestart = DateTime.MinValue;
         var restarts = new Queue<DateTime>();
 
@@ -90,6 +104,16 @@ static class GpuCapGuard
                 double limitW; uint util, temp;
                 if (!ReadGpu(out limitW, out util, out temp)) continue;
                 bool capped = limitW <= CapW;
+                idlePolls = util < IdleUtil ? idlePolls + 1 : 0;
+
+                // boostretry: after a fallback, try to get Dynamic Boost back once the GPU has been idle ~15 s.
+                if (Mode == "boostretry" && fallback && !capped && DateTime.Now >= nextRetry && idlePolls >= 3)
+                {
+                    TryRestoreBoost();
+                    lastRestart = DateTime.Now;
+                    idlePolls = 0;
+                    continue;
+                }
 
                 // Stable mode: a driver update can re-enable NVPCF. Turn it off again while the GPU is idle.
                 bool reenabled = Mode == "stable" && !capped && util < IdleUtil && NvpcfEnabled();
@@ -112,9 +136,43 @@ static class GpuCapGuard
 
                 Thread.Sleep(10000);
                 if (ReadGpu(out limitW, out util, out temp)) Log("After fix: limit " + limitW + " W");
+
+                if (Mode == "boostretry" && capped)
+                {
+                    // Cap came back soon after a restore -> the trigger is still there: wait longer next time.
+                    retryWait = (DateTime.Now - lastRestore).TotalMinutes < 5
+                        ? Math.Min(retryWait * 2, RetryMaxMinutes) : RetryMinutes;
+                    fallback = true;
+                    nextRetry = DateTime.Now.AddMinutes(retryWait);
+                    Log("Will try Dynamic Boost again in " + retryWait + " min (when the GPU is idle)");
+                }
             }
             catch (Exception ex) { Log("Error: " + ex.Message); }
         }
+    }
+
+    static void TryRestoreBoost()
+    {
+        Log("Trying to restore Dynamic Boost");
+        SetNvpcf(true);
+        RestartGpu("boost retry");
+        Thread.Sleep(20000);                     // give the firmware time to re-apply its cap
+
+        double limitW; uint util, temp;
+        if (ReadGpu(out limitW, out util, out temp) && limitW > CapW)
+        {
+            fallback = false;
+            lastRestore = DateTime.Now;
+            Log("Dynamic Boost restored (limit " + limitW + " W)");
+            return;
+        }
+
+        Log("Firmware cap still active (" + limitW + " W) - back to stable");
+        SetNvpcf(false);
+        RestartGpu("boost retry failed");
+        retryWait = Math.Min(retryWait * 2, RetryMaxMinutes);
+        nextRetry = DateTime.Now.AddMinutes(retryWait);
+        Log("Next try in " + retryWait + " min");
     }
 
     static bool NvmlAvailable()
@@ -182,7 +240,12 @@ static class GpuCapGuard
             {
                 switch (k)
                 {
-                    case "mode": Mode = v.ToLowerInvariant() == "boost" ? "boost" : "stable"; break;
+                    case "mode":
+                        v = v.ToLowerInvariant();
+                        Mode = (v == "boost" || v == "boostretry") ? v : "stable";
+                        break;
+                    case "retryminutes": RetryMinutes = Math.Max(1, int.Parse(v)); break;
+                    case "retrymaxminutes": RetryMaxMinutes = Math.Max(1, int.Parse(v)); break;
                     case "aconly": AcOnly = bool.Parse(v); break;
                     case "onlywhenidle": OnlyWhenIdle = bool.Parse(v); break;
                     case "capw": CapW = double.Parse(v, inv); break;
