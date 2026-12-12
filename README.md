@@ -18,13 +18,13 @@
 
 ## About The Project
 
-Dell G15 5530 and G16 7630 laptops cut GPU power to ~30 W when the firmware thinks the laptop is moving, tilted, on a soft surface or too warm ([Dell KB 000217923](https://www.dell.com/support/kbdoc/en-us/000217923/), [KB 000215120](https://www.dell.com/support/kbdoc/en-us/000215120)). The cap often won't release while plugged in, and Dell has no option to turn it off. GpuCapGuard disables the *NVIDIA Platform Controllers and Framework* device the cap travels through and restarts the NVIDIA driver, so the GPU runs at its own default limit (115 W on an RTX 4050) instead of 30 W. About 13 KB on disk, ~15 MB of RAM, and it checks every 5 seconds.
+Dell G15 5530 and G16 7630 laptops cut GPU power to ~30 W when the firmware thinks the laptop is moving, tilted, on a soft surface or too warm ([Dell KB 000217923](https://www.dell.com/support/kbdoc/en-us/000217923/), [KB 000215120](https://www.dell.com/support/kbdoc/en-us/000215120)). The cap often won't release while plugged in, and Dell has no option to turn it off. GpuCapGuard disables the *NVIDIA Platform Controllers and Framework* device the cap travels through and restarts the NVIDIA driver, so the GPU runs at its own default limit (115 W on an RTX 4050) instead of 30 W. It lives in the tray, uses about 25 MB of RAM and checks every 5 seconds.
 
 ## Requirements
 
 - Windows 10/11 x64 with .NET Framework 4.x (built in)
 - An NVIDIA GPU with the driver installed and the *NVIDIA Platform Controllers and Framework* device
-- Administrator rights to install (it runs as SYSTEM)
+- Administrator rights to install (it starts at logon with admin rights, with no UAC prompt)
 - Tested on a Dell G15 5530 with an RTX 4050
 
 ## Installing
@@ -37,16 +37,19 @@ cd GpuCapGuard
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-It builds `GpuCapGuard.exe` with the C# compiler built into Windows, copies it to `C:\Program Files\GpuCapGuard` and registers a hidden startup task. About 30 seconds later the screen flickers once while the driver restarts.
+It builds `GpuCapGuard.exe` with the C# compiler built into Windows, copies it to `C:\Program Files\GpuCapGuard` and registers a task that starts it with admin rights each time you log in. A **G** icon appears in the tray. If the mode needs a change, the screen flickers once while the driver restarts.
 
 ## Usage
 
-Settings live in `C:\Program Files\GpuCapGuard\GpuCapGuard.ini`. Edit it as admin, then restart Windows.
+The tray icon shows the state: green is full power, red is capped, yellow is fixing, and grey is on battery or paused. Hover over it for the power limit, power draw, temperature, mode and caps blocked today. Right-click to switch modes (applied immediately and saved), pause, open the log or settings, or exit. Double-click opens the log.
+
+Other settings live in `C:\Program Files\GpuCapGuard\GpuCapGuard.ini`. Edit it via the tray's *Open settings*, then restart Windows.
 
 ```ini
 Mode=stable            ; stable | boost | boostretry
 AcOnly=true            ; only act on AC power, leave battery limits alone
 OnlyWhenIdle=false     ; true = never restart the driver while the GPU is busy
+Notify=true            ; tray pop-up when a cap is removed or the mode changes
 CapW=35                ; a limit at or below this (watts) counts as capped
 RetryMinutes=10        ; boostretry: first retry after a fallback
 RetryMaxMinutes=60     ; boostretry: longest wait between retries
