@@ -16,8 +16,11 @@ It checks the GPU's power limit every 5 seconds through NVIDIA's own library (NV
 |---|---|
 | `stable` (default) | NVPCF stays off. The GPU stays at its default limit (e.g. 115 W), is never capped, and the screen never flickers. |
 | `boost` | NVPCF stays on, so Dynamic Boost works (e.g. 140 W). When the cap appears, it switches to `stable` (the screen flickers for ~1 s). Dynamic Boost comes back after the next restart. |
+| `boostretry` | Like `boost`, but after falling back it retries Dynamic Boost while the GPU is idle (first after 10 min). If the cap is still there, it goes back to 115 W and waits longer before trying again (20, 40, then at most 60 min), so you get 140 W as often as possible with little flicker. |
 
-On the tested laptop, the firmware applies the cap as soon as the charger is plugged in. So `boost` mode usually falls back to 115 W on AC anyway, which is why `stable` is the default.
+On the tested laptop, the cap often came back within seconds of plugging in the charger, probably because plugging in moves the laptop slightly. So `boost` usually ends up at 115 W on AC, which is why `stable` is the default.
+
+A steady 140 W without NVPCF isn't possible: laptop drivers refuse manual limits (`nvidia-smi -pl` says *"Changing power management limit is not supported"*). 140 W is only available through Dynamic Boost, which needs NVPCF.
 
 ## Requirements
 
@@ -46,7 +49,8 @@ Edit `C:\Program Files\GpuCapGuard\GpuCapGuard.ini` (as admin), then restart Win
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `Mode` | `stable` | `stable` or `boost` (see above) |
+| `Mode` | `stable` | `stable`, `boost` or `boostretry` (see above) |
+| `RetryMinutes` / `RetryMaxMinutes` | `10` / `60` | `boostretry` only: first retry delay and the longest wait between retries |
 | `AcOnly` | `true` | Only act on AC power. On battery, the firmware's lower limits save battery. |
 | `OnlyWhenIdle` | `false` | `true` = never restart the driver while the GPU is busy (some games crash when the driver restarts) |
 | `CapW` | `35` | A limit at or below this many watts counts as capped |
