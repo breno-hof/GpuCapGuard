@@ -1,62 +1,95 @@
-# GpuCapGuard
+![made-with-csharp](https://img.shields.io/badge/Made%20with-C%23-brightgreen)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows&logoColor=white)](#requirements)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-Keeps the NVIDIA GPU on Dell G-series laptops from getting stuck at **~30 W** by Dell's firmware power cap.
+<br />
+<div align="center">
+  <h1>GpuCapGuard</h1>
+  <p>Tiny Windows watcher that keeps Dell's ~30 W firmware cap off your NVIDIA GPU.</p>
+  <p>
+    <a href="#about-the-project">About The Project</a> •
+    <a href="#installing">Installing</a> •
+    <a href="#usage">Usage</a> •
+    <a href="#examples">Examples</a> •
+    <a href="#best-practice">Best Practice</a> •
+    <a href="#uninstalling">Uninstalling</a>
+  </p>
+</div>
 
-Dell G15 5530 and G16 7630 laptops cut GPU power to about 30 W when the firmware decides the laptop is moving, tilted, on a soft surface, too hot or running benchmark tools ([Dell KB 000217923](https://www.dell.com/support/kbdoc/en-us/000217923/), [Dell KB 000215120](https://www.dell.com/support/kbdoc/en-us/000215120)). The cap often won't release while the laptop is plugged in, even on a desk, and in games it can cut FPS by 30–50%. Dell offers no way to turn it off.
+## About The Project
 
-GpuCapGuard is a tiny background program (~11 KB, ~15 MB RAM) that blocks the cap.
-
-## How it works
-
-Dell's firmware sends the cap to the NVIDIA driver through the **NVIDIA Platform Controllers and Framework** (NVPCF) device. GpuCapGuard disables that device and restarts the NVIDIA driver. The GPU then runs at its own default power limit (115 W on an RTX 4050) instead of the firmware's 30 W.
-
-It checks the GPU's power limit every 5 seconds through NVIDIA's own library (NVML) and runs hidden as a startup task.
-
-| Mode | What you get |
-|---|---|
-| `stable` (default) | NVPCF stays off. The GPU stays at its default limit (e.g. 115 W), is never capped, and the screen never flickers. |
-| `boost` | NVPCF stays on, so Dynamic Boost works (e.g. 140 W). When the cap appears, it switches to `stable` (the screen flickers for ~1 s). Dynamic Boost comes back after the next restart. |
-| `boostretry` | Like `boost`, but after falling back it retries Dynamic Boost while the GPU is idle (first after 10 min). If the cap is still there, it goes back to 115 W and waits longer before trying again (20, 40, then at most 60 min), so you get 140 W as often as possible with little flicker. |
-
-On the tested laptop, the cap often came back within seconds of plugging in the charger, probably because plugging in moves the laptop slightly. So `boost` usually ends up at 115 W on AC, which is why `stable` is the default.
-
-A steady 140 W without NVPCF isn't possible: laptop drivers refuse manual limits (`nvidia-smi -pl` says *"Changing power management limit is not supported"*). 140 W is only available through Dynamic Boost, which needs NVPCF.
+Dell G15 5530 and G16 7630 laptops cut GPU power to ~30 W when the firmware thinks the laptop is moving, tilted, on a soft surface or too warm ([Dell KB 000217923](https://www.dell.com/support/kbdoc/en-us/000217923/), [KB 000215120](https://www.dell.com/support/kbdoc/en-us/000215120)). The cap often won't release while plugged in, and Dell has no option to turn it off. GpuCapGuard disables the *NVIDIA Platform Controllers and Framework* device the cap travels through and restarts the NVIDIA driver, so the GPU runs at its own default limit (115 W on an RTX 4050) instead of 30 W. About 13 KB on disk, ~15 MB of RAM, and it checks every 5 seconds.
 
 ## Requirements
 
-- Windows 10/11, 64-bit
-- A laptop with an NVIDIA GPU and the *NVIDIA Platform Controllers and Framework* device. Tested on a **Dell G15 5530 (RTX 4050)**.
-- NVIDIA driver installed (provides `nvml.dll`)
-- **Administrator rights** to install. It runs as SYSTEM, because disabling a device needs admin.
+- Windows 10/11 x64 with .NET Framework 4.x (built in)
+- An NVIDIA GPU with the driver installed and the *NVIDIA Platform Controllers and Framework* device
+- Administrator rights to install (it runs as SYSTEM)
+- Tested on a Dell G15 5530 with an RTX 4050
 
-## Install
+## Installing
 
-1. Download or clone this repository.
-2. Open **PowerShell as Administrator** in the folder and run:
+Clone the repo and run the installer from an **Administrator** PowerShell:
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\install.ps1
-   ```
+```powershell
+git clone https://github.com/breno-hof/GpuCapGuard.git
+cd GpuCapGuard
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
 
-   This builds `GpuCapGuard.exe` with the C# compiler built into Windows (no SDK needed), copies it to `C:\Program Files\GpuCapGuard` and registers a startup task.
-3. About 30 seconds later the screen flickers once while the NVIDIA driver restarts. That's normal.
+It builds `GpuCapGuard.exe` with the C# compiler built into Windows, copies it to `C:\Program Files\GpuCapGuard` and registers a hidden startup task. About 30 seconds later the screen flickers once while the driver restarts.
 
-**Check it's working:** run `nvidia-smi -q -d POWER` and look for *Current Power Limit* at the default value (e.g. 115 W), not 30 W. To see what it did, read `C:\ProgramData\GpuCapGuard\log.txt`.
+## Usage
 
-## Settings
+Settings live in `C:\Program Files\GpuCapGuard\GpuCapGuard.ini`. Edit it as admin, then restart Windows.
 
-Edit `C:\Program Files\GpuCapGuard\GpuCapGuard.ini` (as admin), then restart Windows.
+```ini
+Mode=stable            ; stable | boost | boostretry
+AcOnly=true            ; only act on AC power, leave battery limits alone
+OnlyWhenIdle=false     ; true = never restart the driver while the GPU is busy
+CapW=35                ; a limit at or below this (watts) counts as capped
+RetryMinutes=10        ; boostretry: first retry after a fallback
+RetryMaxMinutes=60     ; boostretry: longest wait between retries
+PollSeconds=5
+```
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `Mode` | `stable` | `stable`, `boost` or `boostretry` (see above) |
-| `RetryMinutes` / `RetryMaxMinutes` | `10` / `60` | `boostretry` only: first retry delay and the longest wait between retries |
-| `AcOnly` | `true` | Only act on AC power. On battery, the firmware's lower limits save battery. |
-| `OnlyWhenIdle` | `false` | `true` = never restart the driver while the GPU is busy (some games crash when the driver restarts) |
-| `CapW` | `35` | A limit at or below this many watts counts as capped |
-| `PollSeconds` | `5` | How often it checks |
+- `stable` keeps the GPU at its default limit (115 W). It's never capped and never flickers. This is the default.
+- `boost` keeps Dynamic Boost (140 W) until the cap appears, then switches to `stable` until the next restart.
+- `boostretry` is like `boost`, but while the GPU is idle it retries Dynamic Boost after 10, then 20, 40 and at most 60 minutes.
 
-## Uninstall
+Everything is logged to `C:\ProgramData\GpuCapGuard\log.txt`.
+
+## Examples
+
+Checking the limit (it should be the default, not 30 W):
+
+```powershell
+nvidia-smi --query-gpu=enforced.power.limit,clocks_throttle_reasons.sw_power_cap --format=csv
+```
+
+A cap being caught right after plugging in the charger:
+
+```text
+12:07:51  Cap detected: limit 30 W, GPU 0%, 57 C
+12:07:51  NVPCF disabled
+12:07:54  Restarting NVIDIA driver (cap removal)
+12:08:14  After fix: limit 115 W
+```
+
+Measured on a G15 5530 / RTX 4050: capped at 30 W and ~1,700 MHz before, 115 W limit and 2,550 MHz under load after.
+
+## Best Practice
+
+GpuCapGuard turns off a protection Dell built in. The GPU still throttles itself at ~87 °C, but Dell's limits for skin temperature and lap use no longer apply.
+
+- Play on a hard, flat surface with the vents clear. Don't game with it on your lap.
+- Check the battery first. If it's below ~60% health (`powercfg /batteryreport`) or the touchpad or bottom panel is bulging, replace it before using this.
+- Use `stable` or `OnlyWhenIdle=true` if a game crashes when the driver restarts. The screen goes black for about 1 second.
+- A steady 140 W isn't possible. Laptop drivers reject `nvidia-smi -pl` ("not supported"), so 140 W only comes through Dynamic Boost (`boost` / `boostretry`).
+- NVIDIA driver updates can switch NVPCF back on. GpuCapGuard notices and switches it off again once the GPU is idle.
+- Use at your own risk. It may affect warranty support, and it comes with no warranty (see [LICENSE](LICENSE)).
+
+## Uninstalling
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
@@ -64,14 +97,9 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 
 This removes the task and program and re-enables NVPCF. Restart Windows afterwards.
 
-## ⚠️ Read before using
+## Credits
 
-- **This turns off a protection Dell built in.** The GPU's own thermal protection (it throttles at ~87 °C) still works, but Dell's limits for **skin temperature, lap use and battery stress** won't.
-  - Use the laptop on a hard, flat surface with the vents clear. **Don't game with it on your lap.**
-- **Worn or swollen batteries:** if your battery is badly worn, or the touchpad or bottom panel is bulging, fix the battery first.
-- **Driver restarts:** when the driver restarts, the screen goes black for about a second. A game that's running at that moment can crash. Use `stable` mode or `OnlyWhenIdle=true` to avoid restarts during play.
-- **You lose Dynamic Boost** (the extra 25 W, e.g. 140 W instead of 115 W) in `stable` mode.
-- NVIDIA driver updates can re-enable NVPCF. GpuCapGuard notices and disables it again the next time the GPU is idle.
-- Changing system power behaviour may affect warranty support. **Use at your own risk.** The software comes with no warranty (see [LICENSE](LICENSE)).
+- [Dell KB 000217923](https://www.dell.com/support/kbdoc/en-us/000217923/) and [KB 000215120](https://www.dell.com/support/kbdoc/en-us/000215120), for documenting the cap triggers.
+- [NVML](https://developer.nvidia.com/management-library-nvml), NVIDIA's monitoring library, used to read the power limit.
 
-Not affiliated with Dell or NVIDIA. Dell, Alienware and NVIDIA are trademarks of their respective owners.
+Not affiliated with Dell or NVIDIA. All trademarks belong to their owners.
