@@ -1,17 +1,14 @@
-// GpuCapGuard - stops Dell's firmware GPU power cap (the ~30 W "laptop mode" limit)
-// from throttling the NVIDIA GPU on Dell G-series laptops (tested: Dell G15 5530, RTX 4050).
+// GpuCapGuard - removes Dell's firmware GPU power cap (the ~30 W "laptop mode" limit)
+// on Dell G-series laptops (tested: Dell G15 5530, RTX 4050) without crashing your games.
 //
-// How: Dell's firmware sends the cap to the NVIDIA driver through the
-// "NVIDIA Platform Controllers and Framework" (NVPCF) device. With NVPCF disabled
-// and the driver restarted, the GPU runs at its own default power limit instead.
+// How: once the firmware caps the GPU, the limit lives inside the NVIDIA driver until the
+// driver is reset. Tests showed nothing else clears it (not the motion sensor, not the Intel
+// DTT/IPF services, not disabling the NVIDIA Platform Controllers device). A driver reset
+// crashes any game using the GPU, so GpuCapGuard 2 only resets when NO program is running
+// on the NVIDIA GPU. While a game runs it just tells you, and fixes it the moment you close it.
 //
-// Modes (GpuCapGuard.ini or the tray menu):
-//   stable     - NVPCF kept off: fixed default limit (e.g. 115 W), never capped, no flicker.
-//   boost      - NVPCF on (Dynamic Boost, e.g. 140 W); falls back to stable the moment the cap appears.
-//   boostretry - like boost, but after a fallback it retries Dynamic Boost while the GPU is idle
-//                (10 -> 20 -> 40 -> 60 min while the cap persists).
-//
-// A fixed 140 W without NVPCF is not possible: laptop drivers refuse manual power limits.
+// NVIDIA features are left alone: the NVIDIA Platform Controllers and Framework (NVPCF)
+// device stays on, so Dynamic Boost (e.g. 140 W) and CPU/GPU power sharing keep working.
 //
 // Runs at logon with admin rights (scheduled task) and shows a tray icon. License: MIT.
 // Written for the C# 5 compiler that ships with Windows (no C# 6+ syntax).
@@ -29,10 +26,11 @@ using System.Windows.Forms;
 
 static class GpuCapGuard
 {
-    const string Version = "1.2.0";
+    const string Version = "2.0.0";
 
     // ---------- NVML (NVIDIA Management Library, installed with the driver) ----------
     [StructLayout(LayoutKind.Sequential)] struct NvmlUtil { public uint gpu; public uint memory; }
+    [StructLayout(LayoutKind.Sequential)] struct NvmlProc { public uint pid; public ulong usedMemory; public uint gpuInstanceId; public uint computeInstanceId; }
     [DllImport("nvml.dll")] static extern int nvmlInit_v2();
     [DllImport("nvml.dll")] static extern int nvmlShutdown();
     [DllImport("nvml.dll")] static extern int nvmlDeviceGetHandleByIndex_v2(uint i, out IntPtr dev);
@@ -40,6 +38,8 @@ static class GpuCapGuard
     [DllImport("nvml.dll")] static extern int nvmlDeviceGetPowerUsage(IntPtr dev, out uint mw);
     [DllImport("nvml.dll")] static extern int nvmlDeviceGetUtilizationRates(IntPtr dev, out NvmlUtil u);
     [DllImport("nvml.dll")] static extern int nvmlDeviceGetTemperature(IntPtr dev, int sensor, out uint c);
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetGraphicsRunningProcesses_v3(IntPtr dev, ref uint count, [Out] NvmlProc[] infos);
+    [DllImport("nvml.dll")] static extern int nvmlDeviceGetComputeRunningProcesses_v3(IntPtr dev, ref uint count, [Out] NvmlProc[] infos);
 
     // ---------- Windows ----------
     [StructLayout(LayoutKind.Sequential)]
@@ -50,41 +50,33 @@ static class GpuCapGuard
     static bool OnAC() { SYSTEM_POWER_STATUS s; return GetSystemPowerStatus(out s) && s.ACLineStatus == 1; }
 
     // ---------- settings (GpuCapGuard.ini next to the exe) ----------
-    static volatile string Mode = "stable";
     static bool AcOnly = true;           // only act on AC power; on battery let the firmware save power
-    static bool OnlyWhenIdle = false;    // never restart the driver while the GPU is busy
-    static bool Notify = true;           // balloon notification when a cap is removed
+    static bool Notify = true;           // tray notifications
     static double CapW = 35;             // limit at or below this = capped
-    static double IdleUtil = 15;         // GPU % below this = idle
+    static double BusyUtil = 15;         // fallback only: GPU % that counts as busy if the app list can't be read
     static int PollSeconds = 5;
     static int StartupDelaySeconds = 10;
-    static int RetryMinutes = 10;        // boostretry: first retry after a fallback
-    static int RetryMaxMinutes = 60;     // boostretry: longest wait between retries
-    static string NvpcfId = "";          // auto-detected if empty
+    static int MaxResetsPerHour = 4;
+    static string[] IgnoreApps = new string[0];   // programs that may be on the GPU and survive a reset
     static string GpuId = "";            // auto-detected if empty
 
     // ---------- shared status (worker thread writes, tray reads) ----------
-    static volatile string State = "starting";   // starting | ok | capped | working | battery | error
+    static volatile string State = "starting";   // starting | ok | waiting | working | battery | error
     static volatile string ErrorText = "";
+    static volatile string WaitingFor = "";
     static double sLimit, sDraw;
     static uint sTemp;
     static int capsToday;
     static DateTime capsDay = DateTime.Today;
     static volatile bool paused;
+    static volatile bool fixNow;
     static readonly AutoResetEvent wake = new AutoResetEvent(false);
-    static readonly Queue<string> commands = new Queue<string>();
-
-    // boostretry state
-    static bool fallback;
-    static int retryWait;
-    static DateTime nextRetry = DateTime.MaxValue;
-    static DateTime lastRestore = DateTime.MinValue;
 
     // ---------- tray ----------
     static NotifyIcon tray;
     static Control ui;
     static Icon icoGreen, icoRed, icoYellow, icoGray;
-    static ToolStripMenuItem statusItem, modeStable, modeBoost, modeRetry, pauseItem;
+    static ToolStripMenuItem statusItem, pauseItem;
 
     static readonly string LogPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"GpuCapGuard\log.txt");
@@ -99,7 +91,8 @@ static class GpuCapGuard
 
         Directory.CreateDirectory(Path.GetDirectoryName(LogPath));
         LoadIni();
-        Log("GpuCapGuard " + Version + " started. Mode=" + Mode + " AcOnly=" + AcOnly + " OnlyWhenIdle=" + OnlyWhenIdle + " CapW=" + CapW);
+        Log("GpuCapGuard " + Version + " started. AcOnly=" + AcOnly + " CapW=" + CapW +
+            " IgnoreApps=" + string.Join(",", IgnoreApps));
 
         Application.EnableVisualStyles();
         ui = new Control(); ui.CreateControl();             // lets the worker thread post to the UI thread
@@ -140,13 +133,12 @@ static class GpuCapGuard
         m.Items.Add(statusItem);
         m.Items.Add(new ToolStripSeparator());
 
-        var mode = new ToolStripMenuItem("Mode");
-        modeStable = new ToolStripMenuItem("stable - default limit, never capped", null, delegate { Enqueue("mode:stable"); });
-        modeBoost = new ToolStripMenuItem("boost - Dynamic Boost until capped", null, delegate { Enqueue("mode:boost"); });
-        modeRetry = new ToolStripMenuItem("boostretry - retry Dynamic Boost when idle", null, delegate { Enqueue("mode:boostretry"); });
-        mode.DropDownItems.AddRange(new ToolStripItem[] { modeStable, modeBoost, modeRetry });
-        m.Items.Add(mode);
-
+        m.Items.Add("Fix now (closes nothing, but a running game may crash)", null, delegate
+        {
+            fixNow = true;
+            Log("Fix now requested from tray");
+            wake.Set();
+        });
         pauseItem = new ToolStripMenuItem("Pause", null, delegate
         {
             paused = !paused;
@@ -166,12 +158,12 @@ static class GpuCapGuard
     static void RefreshTray()
     {
         string st = paused ? "paused" : State;
-        Icon ic = st == "ok" ? icoGreen : st == "capped" ? icoRed : st == "working" ? icoYellow : icoGray;
+        Icon ic = st == "ok" ? icoGreen : st == "waiting" ? icoRed : st == "working" ? icoYellow : icoGray;
         if (tray.Icon != ic) tray.Icon = ic;
 
         string head =
             st == "ok" ? "Full power" :
-            st == "capped" ? "CAPPED" :
+            st == "waiting" ? "CAPPED - fix after " + WaitingFor + " closes" :
             st == "working" ? "Fixing..." :
             st == "battery" ? "On battery (not acting)" :
             st == "paused" ? "Paused" :
@@ -181,13 +173,10 @@ static class GpuCapGuard
             ? string.Format("Limit {0:0}W | {1:0}W | {2}C", sLimit, sDraw, sTemp)
             : "No GPU data yet";
 
-        string tip = head + "\n" + data + "\n" + Mode + " | caps today " + capsToday;
+        string tip = data + " | fixed " + capsToday + "\n" + head;
         tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;   // Windows tooltip limit
 
-        statusItem.Text = head + "  -  " + data + "  -  caps blocked today: " + capsToday;
-        modeStable.Checked = Mode == "stable";
-        modeBoost.Checked = Mode == "boost";
-        modeRetry.Checked = Mode == "boostretry";
+        statusItem.Text = head + "  -  " + data + "  -  caps fixed today: " + capsToday;
         pauseItem.Text = paused ? "Resume" : "Pause";
     }
 
@@ -227,8 +216,6 @@ static class GpuCapGuard
         try { Process.Start(Path.Combine(Environment.SystemDirectory, "notepad.exe"), "\"" + path + "\""); } catch { }
     }
 
-    static void Enqueue(string cmd) { lock (commands) commands.Enqueue(cmd); wake.Set(); }
-
     // ======================= watcher (background thread) =======================
 
     static void Worker()
@@ -245,25 +232,20 @@ static class GpuCapGuard
 
         if (!NvmlAvailable()) { Fail("NVIDIA driver (nvml.dll) not found"); return; }
         if (GpuId == "") GpuId = FindDevice("PNPClass='Display' AND Name LIKE '%NVIDIA%'");
-        if (NvpcfId == "") NvpcfId = FindDevice(@"DeviceID LIKE 'ACPI\\NVDA0820%'");
         if (GpuId == "") { Fail("No NVIDIA display adapter"); return; }
-        if (NvpcfId == "") { Fail("No NVIDIA Platform Controllers device"); return; }
         Log("GPU: " + GpuId);
-        Log("NVPCF: " + NvpcfId);
+        RestoreNvpcf();
 
-        ApplyMode("startup");
-
-        int cappedPolls = 0, idlePolls = 0, polls = 0;
-        retryWait = RetryMinutes;
-        DateTime lastRestart = DateTime.MinValue;
-        var restarts = new Queue<DateTime>();
+        int cappedPolls = 0, polls = 0;
+        bool told = false;                       // already notified about the current cap
+        DateTime lastReset = DateTime.MinValue;
+        var resets = new Queue<DateTime>();
 
         while (true)
         {
             wake.WaitOne(PollSeconds * 1000);
             try
             {
-                ProcessCommands();
                 if (DateTime.Today != capsDay) { capsDay = DateTime.Today; capsToday = 0; }
                 if (++polls % 6 == 0) EmptyWorkingSet(new IntPtr(-1));   // hand idle memory back to Windows
 
@@ -271,124 +253,74 @@ static class GpuCapGuard
                 if (!ReadGpu(out limitW, out drawW, out util, out temp)) continue;
                 sLimit = limitW; sDraw = drawW; sTemp = temp;
                 bool capped = limitW <= CapW;
+                bool manual = fixNow; fixNow = false;
 
-                if (AcOnly && !OnAC()) { State = "battery"; cappedPolls = 0; continue; }
-                State = capped ? "capped" : "ok";
-                if (paused) { cappedPolls = 0; continue; }
+                if (!manual && AcOnly && !OnAC()) { State = "battery"; cappedPolls = 0; told = false; continue; }
+                if (!capped && !manual) { State = "ok"; cappedPolls = 0; told = false; continue; }
+                if (!manual && (paused || ++cappedPolls < 2)) continue;   // ignore one-off blips
 
-                idlePolls = util < IdleUtil ? idlePolls + 1 : 0;
-
-                // boostretry: after a fallback, try to get Dynamic Boost back once the GPU has been idle ~15 s.
-                if (Mode == "boostretry" && fallback && !capped && DateTime.Now >= nextRetry && idlePolls >= 3)
+                // Never reset the driver under a running game: wait until nothing uses the GPU.
+                List<string> apps = GpuApps(util);
+                if (apps.Count > 0 && !manual)
                 {
-                    TryRestoreBoost();
-                    lastRestart = DateTime.Now;
-                    idlePolls = 0;
+                    WaitingFor = apps[0] + (apps.Count > 1 ? " +" + (apps.Count - 1) : "");
+                    if (State != "waiting")
+                        Log(string.Format("Cap detected: limit {0} W, GPU {1}%, {2} C - waiting, in use by: {3}",
+                            limitW, util, temp, string.Join(", ", apps)));
+                    State = "waiting";
+                    if (!told)
+                    {
+                        told = true;
+                        ShowNotice("GPU capped at " + limitW.ToString("0") + " W",
+                            "Will fix it when " + WaitingFor + " closes (no game crash). Or use 'Fix now' in the tray.");
+                    }
                     continue;
                 }
 
-                // Stable mode: a driver update can re-enable NVPCF. Turn it off again while the GPU is idle.
-                bool reenabled = Mode == "stable" && !capped && util < IdleUtil && NvpcfEnabled();
-
-                if (capped) { if (++cappedPolls < 2) continue; }   // ignore one-off blips
-                else { cappedPolls = 0; if (!reenabled) continue; }
-
-                // Safety: at most 3 automatic driver restarts per hour, at least 60 s apart.
-                while (restarts.Count > 0 && (DateTime.Now - restarts.Peek()).TotalMinutes > 60) restarts.Dequeue();
-                if (restarts.Count >= 3 || (DateTime.Now - lastRestart).TotalSeconds < 60) continue;
-                if (OnlyWhenIdle && util >= IdleUtil) continue;
+                // Safety: limited automatic resets per hour, at least 60 s apart.
+                while (resets.Count > 0 && (DateTime.Now - resets.Peek()).TotalMinutes > 60) resets.Dequeue();
+                if (!manual && (resets.Count >= MaxResetsPerHour || (DateTime.Now - lastReset).TotalSeconds < 60))
+                {
+                    if (State != "waiting") Log("Cap detected but reset limit reached (" + MaxResetsPerHour + "/hour) - waiting");
+                    WaitingFor = "the hourly reset limit"; State = "waiting";
+                    continue;
+                }
 
                 State = "working";
                 double capLimitW = limitW;
-                if (capped) Log(string.Format("Cap detected: limit {0} W, GPU {1}%, {2} C", limitW, util, temp));
-                else Log("NVPCF was re-enabled (driver update?) - disabling again");
-
-                if (NvpcfEnabled()) SetNvpcf(false);
-                RestartGpu(capped ? "cap removal" : "keep stable");
-                lastRestart = DateTime.Now; restarts.Enqueue(lastRestart);
-                cappedPolls = 0;
+                Log(string.Format("{0}: limit {1} W, GPU {2}%, {3} C - nothing on the GPU, resetting driver",
+                    manual ? "Fix now" : "Cap detected", limitW, util, temp) +
+                    (manual && apps.Count > 0 ? " (forced, in use by: " + string.Join(", ", apps) + ")" : ""));
+                ResetGpu();
+                lastReset = DateTime.Now; resets.Enqueue(lastReset);
+                cappedPolls = 0; told = false;
 
                 Thread.Sleep(10000);
                 if (ReadGpu(out limitW, out drawW, out util, out temp))
                 {
                     sLimit = limitW; sDraw = drawW; sTemp = temp;
-                    Log("After fix: limit " + limitW + " W");
-                    if (capped && limitW > CapW)
+                    Log("After reset: limit " + limitW + " W");
+                    if (limitW > CapW && capLimitW <= CapW)
                     {
                         capsToday++;
-                        ShowNotice("GPU cap removed", string.Format("Firmware cap blocked: {0:0} W -> {1:0} W", capLimitW, limitW));
+                        ShowNotice("GPU cap removed", string.Format("{0:0} W -> {1:0} W", capLimitW, limitW));
                     }
                 }
-                State = limitW > CapW ? "ok" : "capped";
-
-                if (Mode == "boostretry" && capped)
-                {
-                    // Cap came back soon after a restore -> the trigger is still there: wait longer next time.
-                    retryWait = (DateTime.Now - lastRestore).TotalMinutes < 5
-                        ? Math.Min(retryWait * 2, RetryMaxMinutes) : RetryMinutes;
-                    fallback = true;
-                    nextRetry = DateTime.Now.AddMinutes(retryWait);
-                    Log("Will try Dynamic Boost again in " + retryWait + " min (when the GPU is idle)");
-                }
+                State = limitW > CapW ? "ok" : "waiting";
+                if (limitW <= CapW) WaitingFor = "the next try";
             }
             catch (Exception ex) { Log("Error: " + ex.Message); }
         }
     }
 
-    static void ProcessCommands()
+    // GpuCapGuard 1.x disabled NVPCF. Turn it back on so Dynamic Boost and NVIDIA features return
+    // (takes effect at the next driver reset or reboot).
+    static void RestoreNvpcf()
     {
-        while (true)
-        {
-            string cmd;
-            lock (commands) { if (commands.Count == 0) return; cmd = commands.Dequeue(); }
-            if (cmd.StartsWith("mode:"))
-            {
-                string m = cmd.Substring(5);
-                if (m == Mode) continue;
-                Mode = m;
-                SaveSetting("Mode", m);
-                Log("Mode switched to " + m + " from tray");
-                ApplyMode("mode switch");
-                ShowNotice("GpuCapGuard", "Mode: " + m);
-            }
-        }
-    }
-
-    // Bring NVPCF into the state the current mode wants (restarts the driver only if something changes).
-    static void ApplyMode(string why)
-    {
-        fallback = false;
-        retryWait = RetryMinutes;
-        nextRetry = DateTime.MaxValue;
-        bool on = NvpcfEnabled();
-        if (Mode == "stable" && on) { State = "working"; SetNvpcf(false); RestartGpu("stable (" + why + ")"); }
-        else if (Mode != "stable" && !on) { State = "working"; SetNvpcf(true); RestartGpu(Mode + " (" + why + ")"); }
-    }
-
-    static void TryRestoreBoost()
-    {
-        State = "working";
-        Log("Trying to restore Dynamic Boost");
-        SetNvpcf(true);
-        RestartGpu("boost retry");
-        Thread.Sleep(20000);                     // give the firmware time to re-apply its cap
-
-        double limitW, drawW; uint util, temp;
-        if (ReadGpu(out limitW, out drawW, out util, out temp) && limitW > CapW)
-        {
-            fallback = false;
-            lastRestore = DateTime.Now;
-            Log("Dynamic Boost restored (limit " + limitW + " W)");
-            ShowNotice("Dynamic Boost restored", "No firmware cap - full boost again.");
-            return;
-        }
-
-        Log("Firmware cap still active (" + limitW + " W) - back to stable");
-        SetNvpcf(false);
-        RestartGpu("boost retry failed");
-        retryWait = Math.Min(retryWait * 2, RetryMaxMinutes);
-        nextRetry = DateTime.Now.AddMinutes(retryWait);
-        Log("Next try in " + retryWait + " min");
+        string id = FindDevice(@"DeviceID LIKE 'ACPI\\NVDA0820%'");
+        if (id == "" || !DeviceDisabled(id)) return;
+        Pnp("/enable-device " + Q(id));
+        Log("Re-enabled NVPCF (left disabled by GpuCapGuard 1.x): Dynamic Boost returns after the next reset/reboot");
     }
 
     // ======================= helpers =======================
@@ -402,7 +334,7 @@ static class GpuCapGuard
     static bool ReadGpu(out double limitW, out double drawW, out uint util, out uint temp)
     {
         limitW = 0; drawW = 0; util = 0; temp = 0;
-        if (nvmlInit_v2() != 0) return false;   // re-init every poll: handles die when the driver restarts
+        if (nvmlInit_v2() != 0) return false;   // re-init every poll: handles die when the driver resets
         try
         {
             IntPtr dev; uint mw; NvmlUtil u;
@@ -417,6 +349,51 @@ static class GpuCapGuard
         finally { nvmlShutdown(); }
     }
 
+    // Names of programs running on the NVIDIA GPU (games, 3D apps, CUDA), minus IgnoreApps.
+    // If the driver can't list them, a busy GPU (>= BusyUtil %) counts as "in use".
+    static List<string> GpuApps(uint util)
+    {
+        var names = new List<string>();
+        bool listed = false;
+        if (nvmlInit_v2() == 0)
+        {
+            try
+            {
+                IntPtr dev;
+                if (nvmlDeviceGetHandleByIndex_v2(0, out dev) == 0)
+                {
+                    var pids = new HashSet<uint>();
+                    listed = AddPids(dev, true, pids) & AddPids(dev, false, pids);
+                    foreach (uint pid in pids)
+                    {
+                        string n;
+                        try { n = Process.GetProcessById((int)pid).ProcessName; } catch { continue; }   // already gone
+                        bool ignored = false;
+                        foreach (string ig in IgnoreApps)
+                            if (string.Equals(ig, n, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(ig, n + ".exe", StringComparison.OrdinalIgnoreCase)) ignored = true;
+                        if (!ignored && !names.Contains(n)) names.Add(n);
+                    }
+                }
+            }
+            catch (EntryPointNotFoundException) { listed = false; }   // very old driver
+            finally { nvmlShutdown(); }
+        }
+        if (!listed && util >= BusyUtil) names.Add("a program (GPU " + util + "% busy)");
+        return names;
+    }
+
+    static bool AddPids(IntPtr dev, bool graphics, HashSet<uint> pids)
+    {
+        var buf = new NvmlProc[64];
+        uint count = (uint)buf.Length;
+        int r = graphics ? nvmlDeviceGetGraphicsRunningProcesses_v3(dev, ref count, buf)
+                         : nvmlDeviceGetComputeRunningProcesses_v3(dev, ref count, buf);
+        if (r != 0) return false;
+        for (int i = 0; i < count && i < buf.Length; i++) pids.Add(buf[i].pid);
+        return true;
+    }
+
     static string FindDevice(string where)
     {
         using (var s = new ManagementObjectSearcher("SELECT DeviceID FROM Win32_PnPEntity WHERE " + where))
@@ -424,21 +401,19 @@ static class GpuCapGuard
         return "";
     }
 
-    // Lightweight device check via the Configuration Manager API (no WMI on every poll).
     [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Locate_DevNodeW(out uint devInst, string id, uint flags);
     [DllImport("cfgmgr32.dll")] static extern int CM_Get_DevNode_Status(out uint status, out uint problem, uint devInst, uint flags);
     const uint CM_PROB_DISABLED = 22;
 
-    static bool NvpcfEnabled()
+    static bool DeviceDisabled(string id)
     {
         uint dev, status, problem;
-        if (CM_Locate_DevNodeW(out dev, NvpcfId, 0) != 0) return false;
+        if (CM_Locate_DevNodeW(out dev, id, 0) != 0) return false;
         if (CM_Get_DevNode_Status(out status, out problem, dev, 0) != 0) return false;
-        return problem != CM_PROB_DISABLED;
+        return problem == CM_PROB_DISABLED;
     }
 
-    static void SetNvpcf(bool on) { Pnp((on ? "/enable-device " : "/disable-device ") + Q(NvpcfId)); Log("NVPCF " + (on ? "enabled" : "disabled")); Thread.Sleep(3000); }
-    static void RestartGpu(string why) { Log("Restarting NVIDIA driver (" + why + ")"); Pnp("/restart-device " + Q(GpuId)); Thread.Sleep(8000); }
+    static void ResetGpu() { Pnp("/restart-device " + Q(GpuId)); Thread.Sleep(8000); }
     static string Q(string s) { return "\"" + s + "\""; }
 
     static void Pnp(string args)
@@ -464,44 +439,24 @@ static class GpuCapGuard
             {
                 switch (k)
                 {
-                    case "mode":
-                        v = v.ToLowerInvariant();
-                        Mode = (v == "boost" || v == "boostretry") ? v : "stable";
-                        break;
                     case "aconly": AcOnly = bool.Parse(v); break;
-                    case "onlywhenidle": OnlyWhenIdle = bool.Parse(v); break;
                     case "notify": Notify = bool.Parse(v); break;
                     case "capw": CapW = double.Parse(v, inv); break;
-                    case "idleutil": IdleUtil = double.Parse(v, inv); break;
+                    case "busyutil": BusyUtil = double.Parse(v, inv); break;
                     case "pollseconds": PollSeconds = Math.Max(2, int.Parse(v)); break;
                     case "startupdelayseconds": StartupDelaySeconds = Math.Max(0, int.Parse(v)); break;
-                    case "retryminutes": RetryMinutes = Math.Max(1, int.Parse(v)); break;
-                    case "retrymaxminutes": RetryMaxMinutes = Math.Max(1, int.Parse(v)); break;
-                    case "nvpcfid": NvpcfId = v; break;
+                    case "maxresetsperhour": MaxResetsPerHour = Math.Max(1, int.Parse(v)); break;
+                    case "ignoreapps":
+                        var list = new List<string>();
+                        foreach (var a in v.Split(',')) if (a.Trim() != "") list.Add(a.Trim());
+                        IgnoreApps = list.ToArray();
+                        break;
                     case "gpuid": GpuId = v; break;
+                    // 1.x settings (Mode, OnlyWhenIdle, NvpcfId, ...) are ignored.
                 }
             }
             catch { Log("Ignoring bad setting: " + line); }
         }
-    }
-
-    // Rewrites one "Key=value" line in the .ini (or appends it), keeping comments.
-    static void SaveSetting(string key, string value)
-    {
-        try
-        {
-            string ini = IniPath();
-            var lines = File.Exists(ini) ? new List<string>(File.ReadAllLines(ini)) : new List<string>();
-            bool done = false;
-            for (int i = 0; i < lines.Count; i++)
-            {
-                string t = lines[i].TrimStart();
-                if (t.StartsWith(key + "=", StringComparison.OrdinalIgnoreCase)) { lines[i] = key + "=" + value; done = true; break; }
-            }
-            if (!done) lines.Add(key + "=" + value);
-            File.WriteAllLines(ini, lines.ToArray());
-        }
-        catch (Exception ex) { Log("Could not save setting: " + ex.Message); }
     }
 
     static readonly object logLock = new object();

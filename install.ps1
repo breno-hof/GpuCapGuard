@@ -17,7 +17,12 @@ Get-Process GpuCapGuard -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep 1
 New-Item -ItemType Directory -Force $dst | Out-Null
 Copy-Item "$src\GpuCapGuard.exe" $dst -Force
-if (-not (Test-Path "$dst\GpuCapGuard.ini")) { Copy-Item "$src\GpuCapGuard.ini" $dst }   # keep existing settings
+$ini = "$dst\GpuCapGuard.ini"
+if ((Test-Path $ini) -and (Select-String -Path $ini -Pattern '^\s*Mode\s*=' -Quiet)) {
+    Move-Item $ini "$ini.v1.bak" -Force    # 1.x settings don't apply to 2.x
+    "Old 1.x settings saved as GpuCapGuard.ini.v1.bak"
+}
+if (-not (Test-Path $ini)) { Copy-Item "$src\GpuCapGuard.ini" $dst }   # keep existing 2.x settings
 
 $action    = New-ScheduledTaskAction -Execute "$dst\GpuCapGuard.exe"
 $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $user
