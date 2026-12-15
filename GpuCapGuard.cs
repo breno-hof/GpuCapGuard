@@ -26,7 +26,8 @@ using System.Windows.Forms;
 
 static class GpuCapGuard
 {
-    const string Version = "2.0.0";
+    const string Version = "2.1.0";
+    const string Repo = "breno-hof/GpuCapGuard";
 
     // ---------- NVML (NVIDIA Management Library, installed with the driver) ----------
     [StructLayout(LayoutKind.Sequential)] struct NvmlUtil { public uint gpu; public uint memory; }
@@ -59,6 +60,8 @@ static class GpuCapGuard
     static int MaxResetsPerHour = 4;
     static string[] IgnoreApps = new string[0];   // programs that may be on the GPU and survive a reset
     static string GpuId = "";            // auto-detected if empty
+    static string FixHotkey = "Ctrl+Alt+G";   // global hotkey for Fix now; empty = off
+    static bool CheckUpdates = true;     // once a day, ask GitHub for the latest release (nothing is downloaded)
 
     // ---------- shared status (worker thread writes, tray reads) ----------
     static volatile string State = "starting";   // starting | ok | waiting | working | battery | error
@@ -76,7 +79,24 @@ static class GpuCapGuard
     static NotifyIcon tray;
     static Control ui;
     static Icon icoGreen, icoRed, icoYellow, icoGray;
-    static ToolStripMenuItem statusItem, pauseItem;
+    static ToolStripMenuItem statusItem, pauseItem, updateItem;
+    static volatile string updateUrl = "";
+    static volatile string updateVersion = "";
+
+    // ---------- global hotkey ----------
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr hWnd, int id, uint mods, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    const int WM_HOTKEY = 0x0312;
+    class HotkeyWindow : NativeWindow
+    {
+        public HotkeyWindow() { CreateHandle(new CreateParams()); }
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_HOTKEY) RequestFix("hotkey");
+            base.WndProc(ref m);
+        }
+    }
+    static HotkeyWindow hotkeyWnd;
 
     static readonly string LogPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"GpuCapGuard\log.txt");
@@ -112,12 +132,22 @@ static class GpuCapGuard
         worker.IsBackground = true;
         worker.Start();
 
+        RegisterFixHotkey();
+
+        if (CheckUpdates)
+        {
+            var upd = new Thread(UpdateLoop);
+            upd.IsBackground = true;
+            upd.Start();
+        }
+
         var timer = new System.Windows.Forms.Timer();
         timer.Interval = 2000;
         timer.Tick += delegate { RefreshTray(); };
         timer.Start();
 
         Application.Run();
+        if (hotkeyWnd != null) { UnregisterHotKey(hotkeyWnd.Handle, 1); hotkeyWnd.DestroyHandle(); }
         tray.Visible = false;
         Log("Exited from tray");
         GC.KeepAlive(mutex);
@@ -133,12 +163,9 @@ static class GpuCapGuard
         m.Items.Add(statusItem);
         m.Items.Add(new ToolStripSeparator());
 
-        m.Items.Add("Fix now (closes nothing, but a running game may crash)", null, delegate
-        {
-            fixNow = true;
-            Log("Fix now requested from tray");
-            wake.Set();
-        });
+        string fixText = "Fix now - a running game may crash";
+        if (FixHotkey != "") fixText += "  (" + FixHotkey + ")";
+        m.Items.Add(fixText, null, delegate { RequestFix("tray"); });
         pauseItem = new ToolStripMenuItem("Pause", null, delegate
         {
             paused = !paused;
@@ -149,6 +176,17 @@ static class GpuCapGuard
         m.Items.Add(pauseItem);
         m.Items.Add("Open log", null, delegate { OpenInNotepad(LogPath); });
         m.Items.Add("Open settings", null, delegate { OpenInNotepad(IniPath()); });
+        m.Items.Add(new ToolStripSeparator());
+        updateItem = new ToolStripMenuItem("", null, delegate { OpenUrl(updateUrl); });
+        updateItem.Visible = false;
+        m.Items.Add(updateItem);
+        m.Items.Add("Check for updates", null, delegate
+        {
+            var t = new Thread(delegate () { CheckForUpdate(true); });
+            t.IsBackground = true;
+            t.Start();
+        });
+        m.Items.Add("About GpuCapGuard " + Version, null, delegate { OpenUrl("https://github.com/" + Repo); });
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add("Exit", null, delegate { Application.Exit(); });
         m.Opening += delegate { RefreshTray(); };
@@ -178,6 +216,103 @@ static class GpuCapGuard
 
         statusItem.Text = head + "  -  " + data + "  -  caps fixed today: " + capsToday;
         pauseItem.Text = paused ? "Resume" : "Pause";
+        updateItem.Visible = updateUrl != "";
+        if (updateUrl != "") updateItem.Text = "Update available: " + updateVersion + " (open download page)";
+    }
+
+    static void RequestFix(string from)
+    {
+        fixNow = true;
+        Log("Fix now requested (" + from + ")");
+        ShowNotice("GpuCapGuard", "Fixing now: the NVIDIA driver resets for ~1 s.");
+        wake.Set();
+    }
+
+    // "Ctrl+Alt+G" -> RegisterHotKey. Runs on the UI thread.
+    static void RegisterFixHotkey()
+    {
+        if (FixHotkey == "") return;
+        uint mods = 0x4000;   // MOD_NOREPEAT
+        Keys key = Keys.None;
+        foreach (string raw in FixHotkey.Split('+'))
+        {
+            string p = raw.Trim().ToLowerInvariant();
+            if (p == "ctrl" || p == "control") mods |= 2;
+            else if (p == "alt") mods |= 1;
+            else if (p == "shift") mods |= 4;
+            else if (p == "win") mods |= 8;
+            else
+            {
+                try { key = (Keys)Enum.Parse(typeof(Keys), raw.Trim(), true); }
+                catch { Log("Bad FixHotkey: " + FixHotkey); return; }
+            }
+        }
+        if (key == Keys.None || (mods & 0xF) == 0) { Log("FixHotkey needs a modifier and a key: " + FixHotkey); return; }
+        hotkeyWnd = new HotkeyWindow();
+        if (!RegisterHotKey(hotkeyWnd.Handle, 1, mods, (uint)key))
+            Log("Hotkey " + FixHotkey + " is taken by another program - pick another in the settings");
+        else
+            Log("Hotkey " + FixHotkey + " = Fix now");
+    }
+
+    static void OpenUrl(string url)
+    {
+        if (url == "" || !url.StartsWith("https://github.com/")) return;   // only ever open GitHub pages
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
+    }
+
+    // ======================= update check (only reads the latest release tag) =======================
+
+    static void UpdateLoop()
+    {
+        Thread.Sleep(TimeSpan.FromMinutes(2));
+        while (true)
+        {
+            CheckForUpdate(false);
+            Thread.Sleep(TimeSpan.FromHours(24));
+        }
+    }
+
+    static void CheckForUpdate(bool manual)
+    {
+        try
+        {
+            System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(
+                "https://api.github.com/repos/" + Repo + "/releases/latest");
+            req.UserAgent = "GpuCapGuard/" + Version;   // GitHub requires a User-Agent; nothing else is sent
+            req.Accept = "application/vnd.github+json";
+            req.Timeout = 15000;
+            string json;
+            using (var resp = req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream()))
+                json = sr.ReadToEnd();
+
+            var tag = System.Text.RegularExpressions.Regex.Match(json, "\"tag_name\"\\s*:\\s*\"v?([0-9]+(\\.[0-9]+){1,3})\"");
+            var url = System.Text.RegularExpressions.Regex.Match(json, "\"html_url\"\\s*:\\s*\"(https://github\\.com/[^\"]+/releases/tag/[^\"]+)\"");
+            if (!tag.Success) { if (manual) ShowNotice("GpuCapGuard", "Could not read the latest release."); return; }
+
+            if (new Version(tag.Groups[1].Value) > new Version(Version))
+            {
+                bool isNew = updateVersion != tag.Groups[1].Value;
+                updateVersion = tag.Groups[1].Value;
+                updateUrl = url.Success ? url.Groups[1].Value : "https://github.com/" + Repo + "/releases/latest";
+                if (isNew || manual)
+                {
+                    Log("Update available: " + updateVersion);
+                    ShowNotice("GpuCapGuard " + updateVersion + " is available", "Right-click the tray icon to open the download page.");
+                }
+            }
+            else if (manual) ShowNotice("GpuCapGuard", "You have the latest version (" + Version + ").");
+        }
+        catch (Exception ex)
+        {
+            var we = ex as System.Net.WebException;
+            var hr = we != null ? we.Response as System.Net.HttpWebResponse : null;
+            if (hr != null && hr.StatusCode == System.Net.HttpStatusCode.NotFound)
+            { if (manual) ShowNotice("GpuCapGuard", "No releases published yet."); return; }
+            if (manual) ShowNotice("GpuCapGuard", "Update check failed: " + ex.Message);
+        }
     }
 
     static Icon MakeIcon(Color c)
@@ -452,6 +587,8 @@ static class GpuCapGuard
                         IgnoreApps = list.ToArray();
                         break;
                     case "gpuid": GpuId = v; break;
+                    case "fixhotkey": FixHotkey = v; break;
+                    case "checkupdates": CheckUpdates = bool.Parse(v); break;
                     // 1.x settings (Mode, OnlyWhenIdle, NvpcfId, ...) are ignored.
                 }
             }

@@ -1,5 +1,8 @@
 # Installs GpuCapGuard: starts at your logon with admin rights (no UAC prompt) and shows a tray icon.
 # Run as Administrator.
+#   .\install.ps1            build from source (default)
+#   .\install.ps1 -Prebuilt  use the GpuCapGuard.exe from a GitHub release (verify it first, see README)
+param([switch]$Prebuilt)
 $ErrorActionPreference = 'Stop'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
            [Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -10,7 +13,12 @@ $dst  = Join-Path $env:ProgramFiles 'GpuCapGuard'    # admin-only folder: the el
 $user = (Get-CimInstance Win32_ComputerSystem).UserName   # the signed-in user (DOMAIN\name)
 if (-not $user) { $user = "$env:USERDOMAIN\$env:USERNAME" }
 
-& "$src\build.ps1"   # always build from source, so the installed exe matches the code
+if ($Prebuilt) {
+    if (-not (Test-Path "$src\GpuCapGuard.exe")) { throw 'GpuCapGuard.exe not found next to install.ps1.' }
+    'Using the prebuilt GpuCapGuard.exe (SHA256 ' + (Get-FileHash "$src\GpuCapGuard.exe").Hash + ')'
+} else {
+    & "$src\build.ps1"   # build from source, so the installed exe matches the code
+}
 
 Stop-ScheduledTask -TaskName GpuCapGuard -ErrorAction SilentlyContinue
 Get-Process GpuCapGuard -ErrorAction SilentlyContinue | Stop-Process -Force

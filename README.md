@@ -33,7 +33,15 @@ NVIDIA features stay on: Dynamic Boost (up to 140 W on an RTX 4050) and CPU/GPU 
 
 ## Installing
 
-Clone the repo and run the installer from an **Administrator** PowerShell:
+**From a release:** download `GpuCapGuard-vX.Y.Z.zip` from [Releases](https://github.com/breno-hof/GpuCapGuard/releases), check it, unzip it and run the installer from an **Administrator** PowerShell:
+
+```powershell
+Get-FileHash .\GpuCapGuard-v2.1.0.zip    # must match SHA256SUMS.txt on the release page
+gh attestation verify .\GpuCapGuard-v2.1.0.zip -R breno-hof/GpuCapGuard   # optional: proves GitHub built it from this repo
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Prebuilt
+```
+
+**From source:** clone the repo and run the installer without `-Prebuilt` from an **Administrator** PowerShell. It builds the exe with the C# compiler built into Windows.
 
 ```powershell
 git clone https://github.com/breno-hof/GpuCapGuard.git
@@ -41,7 +49,9 @@ cd GpuCapGuard
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-It builds `GpuCapGuard.exe` with the C# compiler built into Windows, copies it to `C:\Program Files\GpuCapGuard` and registers a task that starts it with admin rights each time you log in. A **G** icon appears in the tray.
+The installer copies the exe to `C:\Program Files\GpuCapGuard` and registers a task that starts it with admin rights each time you log in. A **G** icon appears in the tray.
+
+Releases are built by GitHub Actions from the tagged source, with SHA-256 checksums and a signed [build attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations). The exe isn't Authenticode-signed, so Windows SmartScreen may warn about an unknown publisher. Building from source avoids that.
 
 Upgrading from 1.x: the installer saves your old settings as `GpuCapGuard.ini.v1.bak`, and GpuCapGuard turns the NVIDIA Platform Controllers device back on. Dynamic Boost returns after the next reset or reboot.
 
@@ -49,9 +59,10 @@ Upgrading from 1.x: the installer saves your old settings as `GpuCapGuard.ini.v1
 
 The tray icon shows the state: green is full power, red is capped and waiting for a game to close, yellow is fixing, and grey is on battery or paused. Hover over it for the power limit, power draw, temperature and caps fixed today. Right-click to:
 
-- **Fix now:** reset immediately, even with a game open (it may crash)
+- **Fix now** (or press **Ctrl+Alt+G** anywhere): reset immediately, even with a game open (it may crash)
 - **Pause / Resume**
 - **Open log** / **Open settings**
+- **Check for updates:** it also checks once a day and shows a link when a newer release exists. Nothing is downloaded or installed automatically.
 - **Exit**
 
 Settings live in `C:\Program Files\GpuCapGuard\GpuCapGuard.ini`. Restart Windows after editing.
@@ -62,6 +73,8 @@ Notify=true            ; tray pop-ups
 CapW=35                ; a limit at or below this (watts) counts as capped
 IgnoreApps=            ; programs that may stay on the GPU during a reset, e.g. obs64,Discord
 MaxResetsPerHour=4     ; protects against reset loops
+FixHotkey=Ctrl+Alt+G   ; global hotkey for Fix now, empty = off
+CheckUpdates=true      ; daily check of the latest GitHub release (sends no personal data)
 PollSeconds=5
 ```
 
