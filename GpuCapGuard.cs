@@ -369,6 +369,7 @@ static class GpuCapGuard
         if (GpuId == "") GpuId = FindDevice("PNPClass='Display' AND Name LIKE '%NVIDIA%'");
         if (GpuId == "") { Fail("No NVIDIA display adapter"); return; }
         Log("GPU: " + GpuId);
+        if (!IsAdmin()) Log("WARNING: not running as admin - caps are detected but can't be fixed. Install with install.ps1.");
         RestoreNvpcf();
 
         int cappedPolls = 0, polls = 0;
@@ -423,10 +424,15 @@ static class GpuCapGuard
 
                 State = "working";
                 double capLimitW = limitW;
-                Log(string.Format("{0}: limit {1} W, GPU {2}%, {3} C - nothing on the GPU, resetting driver",
-                    manual ? "Fix now" : "Cap detected", limitW, util, temp) +
-                    (manual && apps.Count > 0 ? " (forced, in use by: " + string.Join(", ", apps) + ")" : ""));
-                ResetGpu();
+                Log(string.Format("{0}: limit {1} W, GPU {2}%, {3} C - resetting driver{4}",
+                    manual ? "Fix now" : "Cap detected", limitW, util, temp,
+                    apps.Count > 0 ? " (forced, still in use by: " + string.Join(", ", apps) + ")" : " (nothing on the GPU)"));
+                if (!IsAdmin() || !ResetGpu())   // pnputil exits 0 even without admin, so check first
+                {
+                    lastReset = DateTime.Now;   // keep the 60 s spacing, don't retry every poll
+                    Fail(IsAdmin() ? "Driver reset failed (see log)" : "Can't reset: not running as admin (reinstall with install.ps1)");
+                    continue;
+                }
                 lastReset = DateTime.Now; resets.Enqueue(lastReset);
                 cappedPolls = 0; told = false;
 
@@ -548,14 +554,28 @@ static class GpuCapGuard
         return problem == CM_PROB_DISABLED;
     }
 
-    static void ResetGpu() { Pnp("/restart-device " + Q(GpuId)); Thread.Sleep(8000); }
+    static bool IsAdmin()
+    {
+        using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+            return new System.Security.Principal.WindowsPrincipal(id).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+    }
+
+    static bool ResetGpu()
+    {
+        int code = Pnp("/restart-device " + Q(GpuId));
+        if (code != 0 && code != 3010) { Log("pnputil /restart-device failed, exit code " + code); return false; }   // 3010 = reboot suggested
+        Thread.Sleep(8000);
+        return true;
+    }
     static string Q(string s) { return "\"" + s + "\""; }
 
-    static void Pnp(string args)
+    static int Pnp(string args)
     {
         var p = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "pnputil.exe"), args)
         { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
-        p.StandardOutput.ReadToEnd(); p.WaitForExit(30000);
+        p.StandardOutput.ReadToEnd();
+        if (!p.WaitForExit(30000)) return -1;
+        return p.ExitCode;
     }
 
     static void LoadIni()

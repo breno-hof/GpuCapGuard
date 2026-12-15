@@ -31,6 +31,20 @@ if ((Test-Path $ini) -and (Select-String -Path $ini -Pattern '^\s*Mode\s*=' -Qui
     "Old 1.x settings saved as GpuCapGuard.ini.v1.bak"
 }
 if (-not (Test-Path $ini)) { Copy-Item "$src\GpuCapGuard.ini" $dst }   # keep existing 2.x settings
+else {
+    # Add settings introduced by newer versions (with their comments), keeping the user's values.
+    $have = @{}
+    Get-Content $ini | ForEach-Object { if ($_ -match '^\s*([A-Za-z]+)\s*=') { $have[$Matches[1].ToLower()] = 1 } }
+    $block = @(); $added = @()
+    foreach ($line in Get-Content "$src\GpuCapGuard.ini") {
+        if ($line -match '^\s*;') { $block += $line; continue }
+        if ($line -match '^\s*([A-Za-z]+)\s*=' -and -not $have.ContainsKey($Matches[1].ToLower())) {
+            $added += ''; $added += $block; $added += $line
+        }
+        $block = @()
+    }
+    if ($added.Count) { Add-Content $ini $added -Encoding ascii; "Added new settings to GpuCapGuard.ini" }
+}
 
 $action    = New-ScheduledTaskAction -Execute "$dst\GpuCapGuard.exe"
 $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $user

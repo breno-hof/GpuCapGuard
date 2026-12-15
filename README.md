@@ -22,7 +22,7 @@ Dell G15 5530 and G16 7630 laptops cut GPU power to ~30 W when the firmware thin
 
 Once set, the cap lives inside the NVIDIA driver. Only a driver reset clears it. Turning off the motion sensor, restarting Intel's thermal services or disabling NVIDIA's platform device doesn't. A reset crashes any game using the GPU, so GpuCapGuard **only resets when no program runs on the NVIDIA GPU**. If the cap lands mid-game, it tells you and fixes it the moment you close the game.
 
-NVIDIA features stay on: Dynamic Boost (up to 140 W on an RTX 4050) and CPU/GPU power sharing keep working. It lives in the tray, uses about 25 MB of RAM and checks every 5 seconds.
+NVIDIA features stay on: Dynamic Boost (up to 140 W on an RTX 4050) and CPU/GPU power sharing keep working. It lives in the tray, uses about 25–40 MB of RAM and checks every 5 seconds.
 
 ## Requirements
 
